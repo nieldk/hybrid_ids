@@ -32,18 +32,18 @@ Check out [CONTRIBUTION.md](CONTRIBUTION.md) for guidelines and setup instructio
 ## Automatic Intrusion Prevention (IPS)
 - When an anomaly is detected:
   - Identifies the **source IP** of the offending packet.
-  - Checks it against the **allowlist** first, allowlisted IPs/CIDRs are never blocked.
+  - Checks it against the **allowlist** first — allowlisted IPs/CIDRs are never blocked.
   - Executes `iptables` (via `subprocess.run`, no shell interpolation) to **block the IP** dynamically.
-  - Block is **time-limited** (default 15 minutes), a background thread automatically removes the `iptables` rule once it expires, so false positives don't result in permanent bans.
+  - Block is **time-limited** (default 15 minutes) — a background thread automatically removes the `iptables` rule once it expires, so false positives don't result in permanent bans.
   - Block/unblock state is persisted to `blocked_ips.json` and restored automatically if the service restarts.
 
 ---
 
 ## Allowlist
-- `allowlist.txt`, plain text, one IP or CIDR per line, `#` for comments.
+- `allowlist.txt` — plain text, one IP or CIDR per line, `#` for comments.
 - A small hardcoded default allowlist also lives in the script itself (`DEFAULT_ALLOWLIST`) as a safety net even if the file is missing.
 - Allowlisted sources are skipped entirely during analysis (not scored, not used for training).
-- **Hot-reloaded automatically**, the running IDS watches `allowlist.txt` for changes (polled every ~5s) and reloads it without needing a restart. If an IP that's currently blocked becomes allowlisted, it's unblocked immediately rather than waiting out its TTL.
+- **Hot-reloaded automatically** — the running IDS watches `allowlist.txt` for changes (polled every ~5s) and reloads it without needing a restart. If an IP that's currently blocked becomes allowlisted, it's unblocked immediately rather than waiting out its TTL.
 
 ---
 
@@ -61,9 +61,9 @@ python3 ids_ctl.py allow add 192.168.1.0/24
 python3 ids_ctl.py allow remove 192.168.1.0/24
 ```
 
-The CLI only edits the shared state files (`blocked_ips.json`, `allowlist.txt`), it never touches `iptables` directly. The running IDS process is the sole thing that applies/removes firewall rules, picking up CLI edits within ~5 seconds. This avoids two processes racing to modify the same rules.
+The CLI only edits the shared state files (`blocked_ips.json`, `allowlist.txt`) — it never touches `iptables` directly. The running IDS process is the sole thing that applies/removes firewall rules, picking up CLI edits within ~5 seconds. This avoids two processes racing to modify the same rules.
 
-> **Note:** `ids_ctl.py` and the IDS must be run from the same working directory (or be pointed at the same file paths) so they agree on where `blocked_ips.json` and `allowlist.txt` live, see the systemd `WorkingDirectory` setting below.
+> **Note:** `ids_ctl.py` and the IDS must be run from the same working directory (or be pointed at the same file paths) so they agree on where `blocked_ips.json` and `allowlist.txt` live — see the systemd `WorkingDirectory` setting below.
 
 ---
 
@@ -76,12 +76,12 @@ The CLI only edits the shared state files (`blocked_ips.json`, `allowlist.txt`),
     - **Hexadecimal**
     - **ASCII**, for human readability
 - Outputs are color-coded for visibility in terminal logs.
-- All alerts, blocks, unblocks, and reloads are also written to `ids_alerts.log` (disk), independent of terminal output, useful when running as a systemd service.
+- All alerts, blocks, unblocks, and reloads are also written to `ids_alerts.log` (disk), independent of terminal output — useful when running as a systemd service.
 
 ---
 
 ## Lightweight & Extensible
-- Pure Python implementation, no kernel modules.
+- Pure Python implementation — no kernel modules.
 - Easy to modify detection logic or add new defenses (e.g. email alerts, database logging).
 
 ---
@@ -139,7 +139,7 @@ Edit `/opt/hybrid-ids/allowlist.txt` to add your gateway, DNS resolver, and any 
 ---
 
 ## Check Your Network Interface
-Find the correct interface name, it may not be `eth0`:
+Find the correct interface name — it may not be `eth0`:
 ```bash
 ip link show
 ```
@@ -170,7 +170,7 @@ Group=root
 WantedBy=multi-user.target
 ```
 
-`WorkingDirectory` matters here, it's what makes the relative paths (`allowlist.txt`, `blocked_ips.json`, `ids_alerts.log`) resolve to `/opt/hybrid-ids/` instead of `/root/` or wherever else.
+`WorkingDirectory` matters here — it's what makes the relative paths (`allowlist.txt`, `blocked_ips.json`, `ids_alerts.log`) resolve to `/opt/hybrid-ids/` instead of `/root/` or wherever else.
 
 Save and exit.
 
@@ -221,7 +221,7 @@ sudo systemctl disable ids-ips.service
 
 ## Important Notes
 - This service runs as `root` because raw socket access and firewall management (`iptables`) require elevated privileges.
-- The allowlist is your safety net, make sure your gateway, DNS, and any management/jump-box IPs are in it *before* enabling the service on a box you need to keep reachable.
+- The allowlist is your safety net — make sure your gateway, DNS, and any management/jump-box IPs are in it *before* enabling the service on a box you need to keep reachable.
 - Customize script constants (`TRAIN_WINDOW`, `RETRAIN_EVERY`, `BLOCK_DURATION_SEC`, `FLOW_WINDOW_SEC`, `INTERFACE`) near the top of `hybrid_ids.py` to tune behavior for your environment.
 - Customize the script or service file paths if needed.
 
