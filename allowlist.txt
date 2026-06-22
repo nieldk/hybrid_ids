@@ -1,0 +1,15 @@
+# Hybrid IDS allowlist
+# One IP or CIDR per line. Lines starting with # are ignored.
+# These addresses will never be auto-blocked, regardless of model output.
+
+# Example: your default gateway
+# 192.168.1.1
+
+# Example: your local subnet
+# 192.168.1.0/24
+
+# Example: DNS resolver
+# 1.1.1.1
+
+# Example: the IDS host itself (if sniffing on something other than lo)
+# 10.0.0.5
