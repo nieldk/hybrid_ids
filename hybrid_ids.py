@@ -17,6 +17,12 @@ from collections import deque, defaultdict
 from colorama import Fore, Style
 import string
 
+try:
+    import yara
+    YARA_AVAILABLE = True
+except ImportError:
+    YARA_AVAILABLE = False
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -26,9 +32,11 @@ MAX_HISTORY = 2000          # rolling window of feature rows kept for retraining
 FLOW_WINDOW_SEC = 10        # window for per-source rate/port features
 BLOCK_DURATION_SEC = 15 * 60  # auto-unblock after 15 minutes
 LOG_FILE = "ids_alerts.log"
-INTERFACE = "eth2"
+INTERFACE = "eth0"
 ALLOWLIST_FILE = "allowlist.txt"   # one IP or CIDR per line, '#' for comments
 BLOCKLIST_FILE = "blocked_ips.json"  # shared state file with the management CLI
+YARA_RULES_DIR = "yara_rules"       # directory of .yar/.yara files matched against payloads
+YARA_MAX_PAYLOAD_BYTES = 4096       # only scan up to this many bytes of payload per packet
 
 # Always-trusted, hardcoded as a safety net even if the file is missing/empty.
 # Fill in your gateway, DNS, NTP, management IPs, etc.
@@ -139,6 +147,78 @@ def is_allowlisted(ip_str):
         return False
     with allowlist_lock:
         return any(addr in net for net in allowlist_networks)
+
+# ---------------------------------------------------------------------------
+# YARA signature matching (optional layer, parallel to the ML anomaly model)
+# ---------------------------------------------------------------------------
+yara_lock = threading.Lock()
+yara_rules = None          # compiled yara.Rules object, or None if unavailable/unloaded
+yara_rule_files = set()    # tracked file mtimes, for change detection
+
+def _yara_source_files():
+    if not os.path.isdir(YARA_RULES_DIR):
+        return {}
+    files = {}
+    for name in os.listdir(YARA_RULES_DIR):
+        if name.endswith((".yar", ".yara")):
+            path = os.path.join(YARA_RULES_DIR, name)
+            try:
+                files[path] = os.path.getmtime(path)
+            except OSError:
+                continue
+    return files
+
+def load_yara_rules():
+    """Compile all .yar/.yara files in YARA_RULES_DIR into a single ruleset."""
+    if not YARA_AVAILABLE:
+        return None, {}
+
+    sources = _yara_source_files()
+    if not sources:
+        return None, {}
+
+    filepaths = {f"rule_{i}": path for i, path in enumerate(sources)}
+    try:
+        compiled = yara.compile(filepaths=filepaths)
+        logger.info(f"Compiled {len(sources)} YARA rule file(s) from {YARA_RULES_DIR}")
+        return compiled, sources
+    except yara.Error as e:
+        logger.error(f"Failed to compile YARA rules: {e}")
+        print(f"{Fore.RED}[!] YARA rule compilation failed: {e}{Style.RESET_ALL}")
+        return None, {}
+
+def reload_yara_rules(announce=True):
+    global yara_rules, yara_rule_files
+    compiled, sources = load_yara_rules()
+    with yara_lock:
+        yara_rules = compiled
+        yara_rule_files = sources
+    if announce:
+        n = len(sources)
+        if n:
+            print(f"{Fore.CYAN}[*] YARA rules loaded: {n} file(s){Style.RESET_ALL}")
+        elif YARA_AVAILABLE:
+            print(f"{Fore.YELLOW}[!] No YARA rule files found in '{YARA_RULES_DIR}'{Style.RESET_ALL}")
+
+def yara_match_payload(payload_bytes):
+    """Return a list of matched rule names, or [] if no match / no rules loaded."""
+    if not payload_bytes:
+        return []
+    with yara_lock:
+        rules = yara_rules
+    if rules is None:
+        return []
+    try:
+        matches = rules.match(data=payload_bytes[:YARA_MAX_PAYLOAD_BYTES])
+        return [m.rule for m in matches]
+    except yara.Error as e:
+        logger.error(f"YARA match error: {e}")
+        return []
+
+if YARA_AVAILABLE:
+    reload_yara_rules(announce=False)
+elif os.path.isdir(YARA_RULES_DIR) and os.listdir(YARA_RULES_DIR):
+    logger.warning("YARA rule files found but yara-python is not installed (pip install yara-python)")
 
 # per-source sliding state for flow-based features
 # src_ip -> deque[(timestamp, dst_port)]
@@ -259,11 +339,13 @@ def unblock_ip(ip):
         logger.error(f"Failed to unblock {ip}: {e}")
 
 def background_sync_worker():
-    """Background thread: expires old blocks, and watches both the blocklist
-    JSON and the allowlist file for changes made via the management CLI (or
-    edited by hand), reloading them without requiring an IDS restart."""
+    """Background thread: expires old blocks, and watches the blocklist JSON,
+    the allowlist file, and the YARA rules directory for changes made via the
+    management CLI (or edited/dropped in by hand), reloading them without
+    requiring an IDS restart."""
     last_block_mtime = 0
     last_allow_mtime = 0
+    last_yara_signature = frozenset()
     while True:
         now = time.time()
         with block_lock:
@@ -288,6 +370,14 @@ def background_sync_worker():
             logger.info("Allowlist reloaded due to file change")
             print(f"{Fore.CYAN}[*] Allowlist reloaded ({len(allowlist_networks)} networks){Style.RESET_ALL}")
             unblock_newly_allowlisted()
+
+        # pick up YARA rule changes (files added/removed/edited in YARA_RULES_DIR)
+        if YARA_AVAILABLE:
+            current_signature = frozenset(_yara_source_files().items())
+            if current_signature != last_yara_signature:
+                last_yara_signature = current_signature
+                reload_yara_rules()
+
 
         # pick up blocklist changes made by the CLI (e.g. manual block/unblock)
         try:
@@ -382,6 +472,25 @@ def analyze_packet(packet):
         if src_ip in blocked_ips:
             return
 
+    full_payload = bytes(packet.payload)
+
+    # Signature-based check runs regardless of ML training state — a known-bad
+    # pattern shouldn't have to wait for the anomaly model to warm up.
+    yara_hits = yara_match_payload(full_payload)
+    if yara_hits:
+        dst_ip = packet[IP].dst
+        src_port = packet.sport if (TCP in packet or UDP in packet) else "N/A"
+        dst_port = packet.dport if (TCP in packet or UDP in packet) else "N/A"
+        payload_formatted = format_payload(full_payload[:64])
+        alert(
+            f"{Fore.CYAN}YARA signature match ({', '.join(yara_hits)}):\n"
+            f"  From: {src_ip}:{src_port}\n"
+            f"  To:   {dst_ip}:{dst_port}\n"
+            f"  Payload:\n{payload_formatted}\n"
+        )
+        block_ip(src_ip)
+        return
+
     if not trained:
         packet_history.append(feats)
         if len(packet_history) >= TRAIN_WINDOW:
@@ -394,8 +503,7 @@ def analyze_packet(packet):
         dst_ip = packet[IP].dst
         src_port = packet.sport if (TCP in packet or UDP in packet) else "N/A"
         dst_port = packet.dport if (TCP in packet or UDP in packet) else "N/A"
-        payload = bytes(packet.payload)[:64]
-        payload_formatted = format_payload(payload)
+        payload_formatted = format_payload(full_payload[:64])
         alert(
             f"{Fore.CYAN}Anomalous packet detected:\n"
             f"  From: {src_ip}:{src_port}\n"
